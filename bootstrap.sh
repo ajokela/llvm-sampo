@@ -1,0 +1,284 @@
+#!/bin/bash
+#
+# Bootstrap script for building LLVM and Rust with Sampo target support
+#
+# Usage:
+#   ./bootstrap.sh              # Build everything
+#   ./bootstrap.sh llvm         # Build only LLVM
+#   ./bootstrap.sh rust         # Build only Rust (requires LLVM first)
+#   ./bootstrap.sh sysroot      # Create sysroot only (requires Rust first)
+#
+set -e
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WORK_DIR="${WORK_DIR:-$HOME/sampo-toolchain}"
+JOBS="${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
+
+# Colors for output
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+NC='\033[0m' # No Color
+
+log() { echo -e "${GREEN}[sampo]${NC} $1"; }
+warn() { echo -e "${YELLOW}[sampo]${NC} $1"; }
+error() { echo -e "${RED}[sampo]${NC} $1"; exit 1; }
+
+check_prerequisites() {
+    log "Checking prerequisites..."
+
+    local missing=()
+
+    command -v cmake >/dev/null 2>&1 || missing+=("cmake")
+    command -v ninja >/dev/null 2>&1 || missing+=("ninja")
+    command -v python3 >/dev/null 2>&1 || missing+=("python3")
+    command -v git >/dev/null 2>&1 || missing+=("git")
+
+    if [ ${#missing[@]} -ne 0 ]; then
+        error "Missing required tools: ${missing[*]}\n\nInstall with:\n  macOS: brew install ${missing[*]}\n  Ubuntu: sudo apt install ${missing[*]}"
+    fi
+
+    log "All prerequisites found"
+}
+
+build_llvm() {
+    log "Building LLVM with Sampo target..."
+
+    mkdir -p "$WORK_DIR"
+    cd "$WORK_DIR"
+
+    if [ ! -d "llvm-project" ]; then
+        log "Cloning LLVM (this may take a while)..."
+        git clone --depth 1 https://github.com/llvm/llvm-project.git
+    else
+        log "LLVM already cloned, updating..."
+        cd llvm-project && git pull && cd ..
+    fi
+
+    # Copy Sampo backend
+    log "Installing Sampo backend..."
+    cp -r "$SCRIPT_DIR/llvm/lib/Target/Sampo" llvm-project/llvm/lib/Target/
+
+    # Register Sampo target if not already done
+    if ! grep -q "Sampo" llvm-project/llvm/CMakeLists.txt; then
+        log "Registering Sampo target..."
+        # Add Sampo to the experimental targets list
+        sed -i.bak 's/set(LLVM_ALL_TARGETS/set(LLVM_ALL_TARGETS\n  Sampo/' llvm-project/llvm/CMakeLists.txt
+    fi
+
+    # Build LLVM
+    mkdir -p llvm-project/build
+    cd llvm-project/build
+
+    log "Configuring LLVM (Release build)..."
+    cmake -G Ninja \
+        -DLLVM_ENABLE_PROJECTS="clang" \
+        -DLLVM_EXPERIMENTAL_TARGETS_TO_BUILD="Sampo" \
+        -DLLVM_TARGETS_TO_BUILD="X86" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DLLVM_ENABLE_ASSERTIONS=ON \
+        -DLLVM_PARALLEL_LINK_JOBS=2 \
+        ../llvm
+
+    log "Building LLVM with $JOBS parallel jobs..."
+    ninja -j"$JOBS"
+
+    log "LLVM built successfully!"
+    log "LLVM binaries at: $WORK_DIR/llvm-project/build/bin"
+}
+
+build_rust() {
+    log "Building Rust with Sampo target..."
+
+    local LLVM_BUILD="$WORK_DIR/llvm-project/build"
+
+    if [ ! -f "$LLVM_BUILD/bin/llvm-config" ]; then
+        error "LLVM not found at $LLVM_BUILD. Run './bootstrap.sh llvm' first."
+    fi
+
+    cd "$WORK_DIR"
+
+    if [ ! -d "rust" ]; then
+        log "Cloning Rust (this may take a while)..."
+        git clone --depth 1 https://github.com/rust-lang/rust.git
+    else
+        log "Rust already cloned"
+    fi
+
+    cd rust
+
+    # Copy target specification
+    log "Installing Sampo target specification..."
+    cp "$SCRIPT_DIR/rust-target/sampo_unknown_none.rs" \
+       compiler/rustc_target/src/spec/targets/
+
+    # Register the target in mod.rs if not already done
+    if ! grep -q "sampo_unknown_none" compiler/rustc_target/src/spec/mod.rs; then
+        log "Registering sampo-unknown-none target..."
+        # Add to supported_targets! macro
+        sed -i.bak 's/supported_targets! {/supported_targets! {\n    ("sampo-unknown-none", sampo_unknown_none),/' \
+            compiler/rustc_target/src/spec/mod.rs
+    fi
+
+    # Add Sampo arch if not present
+    if ! grep -q "Sampo" compiler/rustc_target/src/spec/mod.rs; then
+        sed -i.bak 's/pub enum Arch {/pub enum Arch {\n    Sampo,/' \
+            compiler/rustc_target/src/spec/mod.rs
+        # Add the arch string mapping
+        sed -i.bak 's/impl Arch {/impl Arch {\n    #[allow(dead_code)]\n    pub const fn sampo_str() -> \&'\''static str { "sampo" }/' \
+            compiler/rustc_target/src/spec/mod.rs
+    fi
+
+    # Detect host triple
+    local HOST_TRIPLE
+    case "$(uname -s)-$(uname -m)" in
+        Linux-x86_64)  HOST_TRIPLE="x86_64-unknown-linux-gnu" ;;
+        Linux-aarch64) HOST_TRIPLE="aarch64-unknown-linux-gnu" ;;
+        Darwin-x86_64) HOST_TRIPLE="x86_64-apple-darwin" ;;
+        Darwin-arm64)  HOST_TRIPLE="aarch64-apple-darwin" ;;
+        *) error "Unsupported platform: $(uname -s)-$(uname -m)" ;;
+    esac
+
+    log "Host triple: $HOST_TRIPLE"
+
+    # Create config.toml
+    log "Creating Rust build configuration..."
+    cat > config.toml << EOF
+# Rust configuration for Sampo cross-compilation
+# Generated by bootstrap.sh
+
+[llvm]
+download-ci-llvm = false
+
+[build]
+target = ["$HOST_TRIPLE", "sampo-unknown-none"]
+docs = false
+extended = false
+
+[rust]
+debug = false
+codegen-units = 1
+
+[target.$HOST_TRIPLE]
+llvm-config = "$LLVM_BUILD/bin/llvm-config"
+EOF
+
+    log "Building Rust stage 1 with Sampo target (this takes a while)..."
+    ./x.py build --stage 1 library --target sampo-unknown-none
+
+    log "Rust built successfully!"
+}
+
+create_sysroot() {
+    log "Creating Sampo sysroot..."
+
+    local RUST_BUILD="$WORK_DIR/rust/build"
+    local SYSROOT="$WORK_DIR/sysroot"
+
+    # Find the host triple
+    local HOST_DIR=$(ls -d "$RUST_BUILD"/*/stage1 2>/dev/null | head -1)
+    if [ -z "$HOST_DIR" ]; then
+        error "Rust build not found. Run './bootstrap.sh rust' first."
+    fi
+
+    HOST_DIR=$(dirname "$HOST_DIR")
+    local HOST_TRIPLE=$(basename "$HOST_DIR")
+
+    log "Host triple: $HOST_TRIPLE"
+
+    # Create sysroot structure
+    mkdir -p "$SYSROOT/lib/rustlib/sampo-unknown-none/lib"
+
+    # Copy libraries
+    local LIB_SRC="$RUST_BUILD/$HOST_TRIPLE/stage1/lib/rustlib/sampo-unknown-none/lib"
+
+    if [ ! -d "$LIB_SRC" ]; then
+        error "Sampo libraries not found at $LIB_SRC"
+    fi
+
+    log "Copying libraries..."
+    cp "$LIB_SRC"/*.rlib "$SYSROOT/lib/rustlib/sampo-unknown-none/lib/" 2>/dev/null || true
+    cp "$LIB_SRC"/*.rmeta "$SYSROOT/lib/rustlib/sampo-unknown-none/lib/" 2>/dev/null || true
+
+    # List what we copied
+    log "Sysroot contents:"
+    ls -la "$SYSROOT/lib/rustlib/sampo-unknown-none/lib/"
+
+    log "Sysroot created at: $SYSROOT"
+
+    # Create a helper script
+    cat > "$WORK_DIR/rustc-sampo" << EOF
+#!/bin/bash
+# Wrapper script for compiling Rust for Sampo
+exec rustc --target sampo-unknown-none \\
+    --sysroot "$SYSROOT" \\
+    -C opt-level=1 \\
+    "\$@"
+EOF
+    chmod +x "$WORK_DIR/rustc-sampo"
+
+    log "Created helper script: $WORK_DIR/rustc-sampo"
+    log ""
+    log "Usage example:"
+    log "  $WORK_DIR/rustc-sampo --emit=asm hello.rs"
+}
+
+print_usage() {
+    cat << EOF
+Sampo LLVM/Rust Bootstrap Script
+
+Usage: $0 [command]
+
+Commands:
+  all       Build everything (default)
+  llvm      Build LLVM with Sampo target
+  rust      Build Rust with Sampo target (requires LLVM)
+  sysroot   Create compilation sysroot (requires Rust)
+  help      Show this help message
+
+Environment variables:
+  WORK_DIR  Build directory (default: ~/sampo-toolchain)
+  JOBS      Parallel build jobs (default: auto-detected)
+
+Examples:
+  ./bootstrap.sh                    # Build everything
+  WORK_DIR=/opt/sampo ./bootstrap.sh llvm   # Build LLVM in /opt/sampo
+  JOBS=8 ./bootstrap.sh rust        # Build Rust with 8 parallel jobs
+
+EOF
+}
+
+main() {
+    local cmd="${1:-all}"
+
+    case "$cmd" in
+        all)
+            check_prerequisites
+            build_llvm
+            build_rust
+            create_sysroot
+            log ""
+            log "Bootstrap complete!"
+            log "Toolchain installed to: $WORK_DIR"
+            ;;
+        llvm)
+            check_prerequisites
+            build_llvm
+            ;;
+        rust)
+            check_prerequisites
+            build_rust
+            ;;
+        sysroot)
+            create_sysroot
+            ;;
+        help|--help|-h)
+            print_usage
+            ;;
+        *)
+            error "Unknown command: $cmd\nRun '$0 help' for usage."
+            ;;
+    esac
+}
+
+main "$@"
